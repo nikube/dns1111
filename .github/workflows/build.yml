@@ -28,8 +28,8 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Version du tag = version de Cargo.toml
-        if: github.ref_type == 'tag'
-        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+        if: github.ref_type == 'tag' && runner.os == 'Linux'
+        run: grep -Fqx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
 
       # Le runner n'utilise pas NetworkManager : on lui confie une carte factice qui route 1.1.1.1.
       - name: NetworkManager de test
@@ -44,6 +44,12 @@ jobs:
 
       - name: Tests (activation et désactivation réelles)
         run: cargo test --locked -- --include-ignored --nocapture --test-threads=1
+
+      - name: Tests avec IPv6 désactivé sur la carte
+        if: runner.os == 'Windows'
+        run: |
+          powershell -Command "Disable-NetAdapterBinding -Name * -ComponentID ms_tcpip6; Get-NetAdapterBinding -ComponentID ms_tcpip6"
+          cargo test --locked -- --include-ignored --nocapture --test-threads=1
 
       - name: Paquet Windows
         if: runner.os == 'Windows'

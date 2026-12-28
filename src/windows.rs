@@ -1,5 +1,6 @@
 //! Windows : API iphlpapi, qui couvre le réglage de la carte et celui du profil réseau.
 use crate::{Res, V4, V6, effective};
+use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};
 
 const FLAG_IPV6: u64 = 0x1;
@@ -111,10 +112,11 @@ pub fn ask(text: &str) -> bool {
 /// Un refus de l'UAC n'est pas une erreur.
 pub fn change(_: &Guid, on: bool) -> Res<bool> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let exe = wide(&exe.to_string_lossy());
+    let exe: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
     let arg = wide(if on { "on" } else { "off" });
-    unsafe { ShellExecuteW(null(), wide("runas").as_ptr(), exe.as_ptr(), arg.as_ptr(), null(), 1) };
-    Ok(false)
+    let code = unsafe { ShellExecuteW(null(), wide("runas").as_ptr(), exe.as_ptr(), arg.as_ptr(), null(), 1) };
+    // Succès au-delà de 32 ; 5 = UAC refusé.
+    if code > 32 || code == 5 { Ok(false) } else { Err(format!("Passage en administrateur impossible (code {code})")) }
 }
 
 /// Carte qui porte la route vers Internet : (nom, guid).
@@ -149,7 +151,11 @@ pub fn apply(guid: &Guid, on: bool) -> Res<()> {
         let mut s = DnsSettings::new(family | FLAG_NAMESERVER | FLAG_PROFILE_NAMESERVER);
         s.name_server = servers.as_mut_ptr();
         s.profile_name_server = empty.as_mut_ptr();
-        check("Modification du DNS", unsafe { SetInterfaceDnsSettings(*guid, &s) })?;
+        let code = unsafe { SetInterfaceDnsSettings(*guid, &s) };
+        // IPv6 absent de la carte (ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND) : rien à régler.
+        if !(family == FLAG_IPV6 && matches!(code, 2 | 1168)) {
+            check("Modification du DNS", code)?;
+        }
     }
     unsafe { DnsFlushResolverCache() };
     Ok(())

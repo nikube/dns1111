@@ -4,7 +4,7 @@ use std::net::IpAddr;
 
 /// Exécute un AppleScript ; `args` arrive dans `argv`, donc sans échappement à gérer.
 fn script(line: &str, args: &[&str]) -> Res<String> {
-    let mut all = vec!["-e", "on run argv", "-e", line, "-e", "end run"];
+    let mut all = vec!["-e", "on run argv", "-e", line, "-e", "end run", "--"];
     all.extend(args);
     cmd("/usr/bin/osascript", &all)
 }
@@ -22,11 +22,18 @@ pub fn ask(text: &str) -> bool {
     script(line, &[text]).is_ok_and(|s| s.ends_with("Oui"))
 }
 
-/// Se relance en admin. `false` si l'utilisateur annule la demande de mot de passe (-128).
-pub fn change(_: &String, on: bool) -> Res<bool> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let line = "do shell script (quoted form of item 1 of argv) & \" \" & (item 2 of argv) with administrator privileges";
-    match script(line, &[&exe.to_string_lossy(), if on { "on" } else { "off" }]) {
+/// argv : service, puis serveurs séparés par des espaces.
+const SET_DNS: &str = "do shell script \"/usr/sbin/networksetup -setdnsservers \" & (quoted form of item 1 of argv) \
+    & \" \" & (item 2 of argv) & \" && { /usr/bin/dscacheutil -flushcache; /usr/bin/killall -HUP mDNSResponder; true; }\"";
+
+fn servers(on: bool) -> String {
+    if on { format!("{V4},{V6}").replace(',', " ") } else { "Empty".into() }
+}
+
+/// Seules des commandes système tournent en root, jamais ce binaire (modifiable, et bloqué dans Téléchargements).
+/// `false` si l'utilisateur annule la demande de mot de passe (-128).
+pub fn change(service: &String, on: bool) -> Res<bool> {
+    match script(&format!("{SET_DNS} with administrator privileges"), &[service, &servers(on)]) {
         Ok(_) => Ok(true),
         Err(e) if e.contains("-128") => Ok(false),
         Err(e) => Err(e),
@@ -42,11 +49,11 @@ pub fn interface() -> Res<(String, String)> {
     Ok((name.clone(), name))
 }
 
-/// Le nom est sur la ligne qui précède « (Hardware Port: …, Device: en0) ».
+/// Le nom est sur la ligne qui précède « (Hardware Port: …, Device: en0) » ; « (*) » = service désactivé.
 fn service(order: &str, device: &str) -> Option<String> {
     let suffix = format!("Device: {device})");
     let lines: Vec<&str> = order.lines().collect();
-    let pair = lines.windows(2).find(|w| w[1].ends_with(&suffix))?;
+    let pair = lines.windows(2).find(|w| !w[0].starts_with("(*)") && w[1].ends_with(&suffix))?;
     Some(pair[0].split_once(") ")?.1.to_string())
 }
 
@@ -58,21 +65,21 @@ pub fn current(service: &String) -> Res<String> {
 }
 
 pub fn apply(service: &String, on: bool) -> Res<()> {
-    let mut args = vec!["-setdnsservers", service];
-    if on { args.extend(V4.split(',').chain(V6.split(','))) } else { args.push("Empty") }
-    cmd("/usr/sbin/networksetup", &args)?;
-    let _ = cmd("/usr/bin/dscacheutil", &["-flushcache"]);
-    let _ = cmd("/usr/bin/killall", &["-HUP", "mDNSResponder"]);
-    Ok(())
+    script(SET_DNS, &[service, &servers(on)]).map(|_| ())
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
     fn service_of_device() {
-        let order = "An asterisk (*) denotes…\n(1) USB (LAN) 10\n(Hardware Port: USB, Device: en10)\n\n(2) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en1)\n";
+        let order = "An asterisk (*) denotes…\n(1) USB (LAN) 10\n(Hardware Port: USB, Device: en10)\n\n(*) Ancien\n(Hardware Port: Wi-Fi, Device: en1)\n\n(2) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en1)\n";
         assert_eq!(super::service(order, "en1").unwrap(), "Wi-Fi");
         assert_eq!(super::service(order, "en10").unwrap(), "USB (LAN) 10");
         assert!(super::service(order, "utun3").is_none());
+    }
+
+    #[test]
+    fn script_argument_starting_with_a_dash() {
+        assert_eq!(super::script("return item 1 of argv", &["-Bureau : activé"]).unwrap(), "-Bureau : activé");
     }
 }
