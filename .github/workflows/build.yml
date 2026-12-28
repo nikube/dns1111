@@ -1,0 +1,99 @@
+name: build
+on:
+  push:
+    branches: [main, dev]
+    tags: ["v*.*.*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Les tests modifient le DNS du runner : root sous macOS et Linux.
+      CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER: sudo
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version du tag = version de Cargo.toml
+        if: github.ref_type == 'tag'
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+
+      # Le runner n'utilise pas NetworkManager : on lui confie une carte factice qui route 1.1.1.1.
+      - name: NetworkManager de test
+        if: runner.os == 'Linux'
+        run: |
+          sudo mkdir -p /etc/NetworkManager/conf.d
+          printf '[keyfile]\nunmanaged-devices=*,except:interface-name:dummy0\n' | sudo tee /etc/NetworkManager/conf.d/10-globally-managed-devices.conf
+          sudo apt-get update -q && sudo apt-get install -qy network-manager
+          sudo nmcli connection add type dummy ifname dummy0 con-name "Test & Co" ipv4.method manual ipv4.addresses 10.99.0.1/24 ipv4.routes 1.1.1.1/32
+          sudo nmcli connection up "Test & Co"
+          ip route get 1.1.1.1
+
+      - name: Tests (activation et désactivation réelles)
+        run: cargo test --locked -- --include-ignored --nocapture --test-threads=1
+
+      - name: Paquet Windows
+        if: runner.os == 'Windows'
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          cargo build --release --locked --target x86_64-pc-windows-msvc
+          mkdir dist && cp target/x86_64-pc-windows-msvc/release/dns1111.exe dist/dns1111-windows-x64.exe
+
+      - name: Paquet macOS (universel)
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add x86_64-apple-darwin aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin --target aarch64-apple-darwin
+          app="DNS 1.1.1.1.app"
+          mkdir -p dist "$app/Contents/MacOS"
+          lipo -create target/{x86_64,aarch64}-apple-darwin/release/dns1111 -output "$app/Contents/MacOS/dns1111"
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
+          sed "s/@VERSION@/$version/" packaging/Info.plist > "$app/Contents/Info.plist"
+          plutil -lint "$app/Contents/Info.plist"
+          codesign --force --sign - "$app"
+          codesign --verify --strict "$app"
+          ditto -c -k --keepParent "$app" dist/dns1111-macos-universal.zip
+
+      - name: Paquet Linux (statique)
+        if: runner.os == 'Linux'
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          cargo build --release --locked --target x86_64-unknown-linux-musl
+          mkdir dist
+          tar -czf dist/dns1111-linux-x64.tar.gz -C target/x86_64-unknown-linux-musl/release dns1111 -C "$PWD/packaging" dns1111.desktop
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dns1111-${{ runner.os }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
